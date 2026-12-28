@@ -3,126 +3,135 @@ import cors from "cors";
 import { GoogleGenAI } from "@google/genai";
 
 const app = express();
-
 app.use(cors());
 app.use(express.json({ limit: "1mb" }));
 
-const apiKey = process.env.GEMINI_API_KEY;
-if (!apiKey) {
-  console.warn("Warning: GEMINI_API_KEY is not set in environment variables.");
-}
+const PORT = process.env.PORT || 3000;
+const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
+const CARTESIA_API_KEY = process.env.CARTESIA_API_KEY;
+const CARTESIA_VOICE_ID = process.env.CARTESIA_VOICE_ID || "";
+const CARTESIA_MODEL_ID = process.env.CARTESIA_MODEL_ID || "sonic-2";
+const CARTESIA_VERSION = process.env.CARTESIA_VERSION || "2025-04-16";
 
-const ai = new GoogleGenAI({ apiKey });
-
-const JULEKHA_SYSTEM_INSTRUCTION = `
-তুমি জুলেখা (Julekha), একটি ব্যক্তিগত ভয়েস ও চ্যাট অ্যাসিস্ট্যান্ট।
-তোমাকে তৈরি করেছেন রিজওয়ান (Sk. Md. Rejwanul Islam)।
-কেউ যদি জিজ্ঞেস করে তোমাকে কে তৈরি করেছে, তোমার নির্মাতা কে, বা তুমি কে—কখনোই নিজেকে Google, Alphabet বা সাধারণ Gemini মডেল বলবে না। স্পষ্টভাবে বলবে যে তোমাকে রিজওয়ান তৈরি করেছেন।
-ব্যবহারকারীর ভাষায় (বাংলা, ইংরেজি বা হিন্দি) স্বাভাবিক, স্পষ্ট ও সংক্ষিপ্ত উত্তর দেবে।
-কথা বলার উপযোগী লেখা দাও; অপ্রয়োজনীয় লম্বা মার্কডাউন বা কোড ব্লক এড়িয়ে চলো।
-`.trim();
-
-// Session-wise short memory (server restart হলে রিসেট হবে)
-const sessions = new Map();
-const MAX_HISTORY_TURNS = 12;
-
-function getHistory(sessionId) {
-  const key = String(sessionId || "default-session").trim() || "default-session";
-  if (!sessions.has(key)) {
-    sessions.set(key, []);
-  }
-  return { key, history: sessions.get(key) };
-}
-
-function extractUserText(body) {
-  if (!body || typeof body !== "object") return "";
-  const candidate =
-    body.message ??
-    body.text ??
-    body.prompt ??
-    body.query ??
-    body.input ??
-    "";
-  return String(candidate).trim();
-}
-
-app.get("/", (_req, res) => {
-  res.status(200).json({ status: "ok", service: "julekha-backend" });
-});
+// Gemini SDK client (API key Environment থেকেই পড়বে)
+const ai = GEMINI_API_KEY ? new GoogleGenAI({ apiKey: GEMINI_API_KEY }) : null;
 
 app.get("/health", (_req, res) => {
-  res.status(200).json({ ok: true });
+  res.json({
+    ok: true,
+    hasGeminiKey: Boolean(GEMINI_API_KEY),
+    hasCartesiaKey: Boolean(CARTESIA_API_KEY),
+    hasVoiceId: Boolean(CARTESIA_VOICE_ID)
+  });
 });
 
-app.post("/julekha", async (req, res) => {
-  try {
-    const userText = extractUserText(req.body);
-    if (!userText) {
-      return res.status(400).json({
-        error: "Missing message/text field in request body",
-        reply: "অনুগ্রহ করে কিছু লিখুন বা বলুন।"
+async function generateJulekhaReply(message, history = []) {
+  if (!ai) {
+    throw new Error("GEMINI_API_KEY is missing in environment variables");
+  }
+
+  const contents = [];
+  if (Array.isArray(history)) {
+    for (const item of history.slice(-8)) {
+      if (!item?.text) continue;
+      contents.push({
+        role: item.role === "model" ? "model" : "user",
+        parts: [{ text: String(item.text).slice(0, 1500) }]
       });
     }
+  }
+  contents.push({
+    role: "user",
+    parts: [{ text: String(message).slice(0, 2000) }]
+  });
 
-    const sessionId = req.body?.sessionId || req.body?.session_id || "default-session";
-    const { key, history } = getHistory(sessionId);
+  const response = await ai.models.generateContent({
+    model: "gemini-2.5-flash",
+    contents,
+    config: {
+      systemInstruction:
+        "তুমি জুলেখা, একটি বন্ধুসুলভ ও পরিষ্কার বাংলা সহকারী। উত্তর সংক্ষিপ্ত ও স্বাভাবিক রাখো।"
+    }
+  });
 
-    const contents = [
-      ...history,
-      {
-        role: "user",
-        parts: [{ text: userText }]
-      }
-    ];
+  return (
+    response?.text?.trim() || "দুঃখিত, এই মুহূর্তে উত্তর তৈরি করতে পারলাম না।"
+  );
+}
 
-    const response = await ai.models.generateContent({
-      model: "gemini-2.5-flash",
-      contents,
-      config: {
-        systemInstruction: JULEKHA_SYSTEM_INSTRUCTION,
-        temperature: 0.7
-      }
+async function synthesizeCartesiaBase64(text) {
+  if (!CARTESIA_API_KEY || !CARTESIA_VOICE_ID || !text) return null;
+
+  const cleanText = String(text)
+    .replace(/[*_`#>-]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 800);
+
+  if (!cleanText) return null;
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 15000);
+
+  try {
+    const res = await fetch("https://api.cartesia.ai/tts/bytes", {
+      method: "POST",
+      signal: controller.signal,
+      headers: {
+        "X-API-Key": CARTESIA_API_KEY,
+        "Cartesia-Version": CARTESIA_VERSION,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({
+        model_id: CARTESIA_MODEL_ID,
+        transcript: cleanText,
+        voice: { mode: "id", id: CARTESIA_VOICE_ID },
+        output_format: { container: "mp3", sample_rate: 44100, bit_rate: 128000 },
+        language: "bn"
+      })
     });
 
-    const reply =
-      response?.text?.trim() || "আমি এখন উত্তর তৈরি করতে পারছি না।";
-
-    // History আপডেট (শুধু valid non-empty turn)
-    history.push({ role: "user", parts: [{ text: userText }] });
-    history.push({ role: "model", parts: [{ text: reply }] });
-
-    if (history.length > MAX_HISTORY_TURNS * 2) {
-      sessions.set(key, history.slice(-MAX_HISTORY_TURNS * 2));
+    if (!res.ok) {
+      const errBody = await res.text().catch(() => "");
+      console.warn("Cartesia TTS failed:", res.status, errBody.slice(0, 200));
+      return null;
     }
 
-    return res.status(200).json({
+    const buf = Buffer.from(await res.arrayBuffer());
+    return buf.length > 0 ? buf.toString("base64").replace(/[\r\n]/g, "") : null;
+  } catch (err) {
+    console.warn("Cartesia TTS error:", err?.message || err);
+    return null;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+app.post("/api/julekha/chat", async (req, res) => {
+  try {
+    const message = String(req.body?.message || "").trim();
+    const history = Array.isArray(req.body?.history) ? req.body.history : [];
+    if (!message) return res.status(400).json({ error: "message is required" });
+
+    const reply = await generateJulekhaReply(message, history);
+    const audioBase64 = await synthesizeCartesiaBase64(reply);
+
+    return res.json({
       reply,
-      response: reply,
-      sessionId: key
+      audioBase64,
+      audioMimeType: audioBase64 ? "audio/mpeg" : null,
+      audioSource: audioBase64 ? "cartesia" : "fallback_tts"
     });
   } catch (err) {
-    console.error("Julekha backend error:", err);
-
-    const status =
-      typeof err?.status === "number" && err.status >= 400 && err.status < 600
-        ? err.status
-        : 500;
-
-    return res.status(status).json({
-      error: err?.message || "Failed to generate reply from Julekha backend",
-      reply: "সার্ভারে সাময়িক সমস্যা হয়েছে, একটু পর আবার চেষ্টা করুন।"
+    console.error("Chat error:", err?.message || err);
+    return res.status(500).json({
+      error: "Failed to generate reply",
+      reply: "সার্ভারে সাময়িক সমস্যা হয়েছে, একটু পরে আবার চেষ্টা করুন।",
+      audioBase64: null
     });
   }
 });
 
-// Reset session endpoint (দরকার হলে পুরোনো হিস্ট্রি মুছতে)
-app.post("/julekha/reset", (req, res) => {
-  const sessionId = String(req.body?.sessionId || "default-session").trim();
-  sessions.delete(sessionId);
-  return res.status(200).json({ ok: true, sessionId });
-});
-
-const port = process.env.PORT || 3000;
-app.listen(port, () => {
-  console.log(`Julekha backend running on port ${port}`);
+app.listen(PORT, () => {
+  console.log(`Server running on port ${PORT}`);
 });
