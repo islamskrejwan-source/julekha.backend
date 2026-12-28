@@ -100,7 +100,6 @@ async function synthesizeCartesiaChunk(text) {
 
 function extractSpeakableChunks(buffer) {
   const chunks = [];
-  // বাংলা ও ইংরেজি বাক্য শেষের চিহ্ন (।, ., !, ?, \n) অনুযায়ী আলাদা করা
   const regex = /([^।.!?\n]+[।.!?\n]+)/g;
   let match;
   let lastIndex = 0;
@@ -111,8 +110,7 @@ function extractSpeakableChunks(buffer) {
     lastIndex = regex.lastIndex;
   }
 
-  const remainder = buffer.slice(lastIndex);
-  return { chunks, remainder };
+  return { chunks, remainder: buffer.slice(lastIndex) };
 }
 
 function sendSse(res, eventName, payload) {
