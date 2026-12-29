@@ -9,11 +9,14 @@ const server = http.createServer(app);
 const PORT = process.env.PORT || 10000;
 
 const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || "").trim();
-const LIVE_MODEL = (
-  process.env.GEMINI_LIVE_MODEL || "gemini-2.5-flash-native-audio-preview-12-2025"
-)
+const ENV_LIVE_MODEL = (process.env.GEMINI_LIVE_MODEL || "")
   .trim()
   .replace(/^models\//, "");
+
+const FALLBACK_LIVE_MODELS = [
+  "gemini-2.5-flash-native-audio-preview-12-2025",
+  "gemini-2.0-flash-exp"
+];
 
 const ai = GEMINI_API_KEY ? new GoogleGenAI({ apiKey: GEMINI_API_KEY }) : null;
 
@@ -26,6 +29,54 @@ const IDENTITY_INSTRUCTION = `
 উত্তর সংক্ষিপ্ত ও কথোপকথনের উপযোগী রাখবে।
 `.trim();
 
+let cachedLiveModels = null;
+let cachedAt = 0;
+
+async function discoverLiveModels() {
+  if (!ai) return [];
+  const now = Date.now();
+  if (cachedLiveModels && now - cachedAt < 5 * 60 * 1000) {
+    return cachedLiveModels;
+  }
+
+  const found = [];
+  try {
+    const pager = await ai.models.list();
+    for await (const model of pager) {
+      const cleanName = (model?.name || "").replace(/^models\//, "");
+      const methods = model?.supportedGenerationMethods || [];
+      const looksLikeLive =
+        cleanName.includes("live") ||
+        cleanName.includes("native-audio") ||
+        methods.some((m) => {
+          const lower = String(m).toLowerCase();
+          return lower.includes("bidi") || lower.includes("live");
+        });
+      if (cleanName && looksLikeLive) {
+        found.push(cleanName);
+      }
+    }
+  } catch (err) {
+    console.error("Failed to list models:", err?.message || err);
+  }
+
+  cachedLiveModels = found;
+  cachedAt = now;
+  return found;
+}
+
+function getCandidateModels(discovered) {
+  const list = [];
+  if (ENV_LIVE_MODEL) list.push(ENV_LIVE_MODEL);
+  for (const m of discovered) {
+    if (!list.includes(m)) list.push(m);
+  }
+  for (const m of FALLBACK_LIVE_MODELS) {
+    if (!list.includes(m)) list.push(m);
+  }
+  return list;
+}
+
 app.use(cors());
 app.use(express.json({ limit: "2mb" }));
 
@@ -34,18 +85,34 @@ app.get("/", (_req, res) => {
     ok: true,
     service: "জুলেখা / মোহাম্মদ রিজওয়ান লাইভ ব্যাকএন্ড",
     livePath: "/live/julekha",
-    healthEndpoint: "/health"
+    healthEndpoint: "/health",
+    modelsEndpoint: "/live-models"
   });
 });
 
-app.get("/health", (_req, res) => {
+app.get("/health", async (_req, res) => {
+  const discovered = ai ? await discoverLiveModels() : [];
   res.json({
     ok: true,
     assistant: "মোহাম্মদ রিজওয়ান",
     role: "জুলেখার অ্যাসিস্ট্যান্ট",
-    model: LIVE_MODEL,
+    configuredLiveModel: ENV_LIVE_MODEL || null,
+    discoveredLiveModels: discovered,
+    candidates: getCandidateModels(discovered),
     livePath: "/live/julekha",
     hasApiKey: Boolean(GEMINI_API_KEY)
+  });
+});
+
+app.get("/live-models", async (_req, res) => {
+  if (!ai) {
+    return res.status(400).json({ ok: false, error: "GEMINI_API_KEY missing" });
+  }
+  const discovered = await discoverLiveModels();
+  res.json({
+    ok: true,
+    configuredLiveModel: ENV_LIVE_MODEL || null,
+    discoveredLiveModels: discovered
   });
 });
 
@@ -58,61 +125,84 @@ wss.on("connection", async (clientWs) => {
   }
 
   let session = null;
+  let activeModel = null;
 
-  try {
-    session = await ai.aio.live.connect({
-      model: LIVE_MODEL,
-      config: {
-        responseModalities: ["AUDIO"],
-        systemInstruction: {
-          parts: [{ text: IDENTITY_INSTRUCTION }]
-        }
-      },
-      callbacks: {
-        onmessage: (msg) => {
-          if (clientWs.readyState !== WebSocket.OPEN) return;
+  const discovered = await discoverLiveModels();
+  const candidates = getCandidateModels(discovered);
 
-          const parts = msg?.serverContent?.modelTurn?.parts || [];
-          for (const part of parts) {
-            if (part?.inlineData?.data) {
+  for (const candidateModel of candidates) {
+    try {
+      session = await ai.aio.live.connect({
+        model: candidateModel,
+        config: {
+          responseModalities: ["AUDIO"],
+          systemInstruction: {
+            parts: [{ text: IDENTITY_INSTRUCTION }]
+          }
+        },
+        callbacks: {
+          onmessage: (msg) => {
+            if (clientWs.readyState !== WebSocket.OPEN) return;
+
+            const parts = msg?.serverContent?.modelTurn?.parts || [];
+            for (const part of parts) {
+              if (part?.inlineData?.data) {
+                clientWs.send(
+                  JSON.stringify({
+                    type: "audio",
+                    mimeType: part.inlineData.mimeType || "audio/pcm;rate=24000",
+                    data: part.inlineData.data
+                  })
+                );
+              }
+              if (part?.text) {
+                clientWs.send(JSON.stringify({ type: "text", text: part.text }));
+              }
+            }
+
+            if (msg?.serverContent?.turnComplete) {
+              clientWs.send(JSON.stringify({ type: "turn_complete" }));
+            }
+          },
+          onerror: (err) => {
+            if (clientWs.readyState === WebSocket.OPEN) {
               clientWs.send(
                 JSON.stringify({
-                  type: "audio",
-                  mimeType: part.inlineData.mimeType || "audio/pcm;rate=24000",
-                  data: part.inlineData.data
+                  type: "error",
+                  message: err?.message || "Live session error"
                 })
               );
             }
-            if (part?.text) {
-              clientWs.send(JSON.stringify({ type: "text", text: part.text }));
+          },
+          onclose: () => {
+            if (clientWs.readyState === WebSocket.OPEN) {
+              clientWs.close(1000, "Session closed");
             }
           }
-
-          if (msg?.serverContent?.turnComplete) {
-            clientWs.send(JSON.stringify({ type: "turn_complete" }));
-          }
-        },
-        onerror: (err) => {
-          if (clientWs.readyState === WebSocket.OPEN) {
-            clientWs.send(
-              JSON.stringify({
-                type: "error",
-                message: err?.message || "Live session error"
-              })
-            );
-          }
-        },
-        onclose: () => {
-          if (clientWs.readyState === WebSocket.OPEN) {
-            clientWs.close(1000, "Session closed");
-          }
         }
-      }
-    });
-  } catch (err) {
-    console.error("Live connect failed:", err?.message || err);
-    clientWs.close(1011, "Failed to start session");
+      });
+      activeModel = candidateModel;
+      break;
+    } catch (err) {
+      console.error(`Live connect failed for ${candidateModel}:`, err?.message || err);
+    }
+  }
+
+  if (!session) {
+    if (clientWs.readyState === WebSocket.OPEN) {
+      clientWs.send(
+        JSON.stringify({
+          type: "error",
+          message: "কোনো সক্রিয় Live মডেলে সংযোগ করা যায়নি।"
+        })
+      );
+      clientWs.close(1011, "Failed to start session");
+    }
     return;
+  }
+
+  if (clientWs.readyState === WebSocket.OPEN) {
+    clientWs.send(JSON.stringify({ type: "session_ready", model: activeModel }));
   }
 
   clientWs.on("message", (raw) => {
@@ -145,5 +235,5 @@ wss.on("connection", async (clientWs) => {
 });
 
 server.listen(PORT, () => {
-  console.log(`Live server running on port ${PORT} (${LIVE_MODEL})`);
+  console.log(`Live server running on port ${PORT} (env model: ${ENV_LIVE_MODEL || "auto"})`);
 });
