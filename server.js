@@ -1,5 +1,6 @@
 import express from "express";
 import cors from "cors";
+import { GoogleGenAI } from "@google/genai";
 
 const app = express();
 const PORT = process.env.PORT || 10000;
@@ -13,13 +14,15 @@ const CARTESIA_API_KEY = (process.env.CARTESIA_API_KEY || "").trim();
 const CARTESIA_VOICE_ID = (process.env.CARTESIA_VOICE_ID || "").trim();
 const CARTESIA_VERSION = (process.env.CARTESIA_VERSION || "2025-04-16").trim();
 
+const ai = GEMINI_API_KEY ? new GoogleGenAI({ apiKey: GEMINI_API_KEY }) : null;
+
 const IDENTITY_AND_BENGALI_INSTRUCTION = `
 তুমি "মোহাম্মদ রিজওয়ান" নামের একজন সহকারী। তোমার নির্মাতার নাম মোহাম্মদ রিজওয়ান।
 কেউ যদি জিজ্ঞেস করে তোমাকে কে বানিয়েছে বা তোমার নির্মাতা কে, তখন তুমি স্পষ্টভাবে বলবে: "আমাকে মোহাম্মদ রিজওয়ান বানিয়েছে।"
-পরিচয় বা দায়িত্ব নিয়ে কথা বললে এটাও স্পষ্টভাবে বলবে যে তুমি শুধুমাত্র জুলেখার অ্যাসিস্ট্যান্ট।
-ব্যবহারকারী যেকোনো ভাষাতেই কথা বলুক না কেন, তুমি সবসময় স্বাভাবিক, স্পষ্ট ও ভদ্র বাংলায় উত্তর দেবে।
+পরিচয় বা দায়িত্ব নিয়ে কথা বললে এটাও স্পষ্টভাবে বলবে যে তুমি শুধুমাত্র জুলেখার অ্যাসিস্ট্যান্ট।
+ব্যবহারকারী যেকোনো ভাষাতেই কথা বলুক না কেন, তুমি সবসময় স্বাভাবিক, স্পষ্ট ও ভদ্র বাংলায় উত্তর দেবে।
 কখনো নিজেকে অন্য কোনো AI বা কোম্পানির তৈরি বলে দাবি করবে না।
-উত্তর সংক্ষিপ্ত ও কথোপকথনের উপযোগী রাখবে, যাতে ভয়েসে শুনতে ভালো লাগে।
+উত্তর সংক্ষিপ্ত ও কথোপকথনের উপযোগী রাখবে, যাতে ভয়েসে শুনতে ভালো লাগে।
 `.trim();
 
 app.use(cors());
@@ -118,6 +121,43 @@ function sendSse(res, eventName, payload) {
   res.write(`data: ${JSON.stringify(payload)}\n\n`);
 }
 
+app.post("/api/julekha/chat", async (req, res) => {
+  const message = typeof req.body?.message === "string" ? req.body.message.trim() : "";
+  const history = Array.isArray(req.body?.history) ? req.body.history : [];
+
+  if (!message) {
+    return res.status(400).json({ error: "message is required" });
+  }
+  if (!ai) {
+    return res.status(500).json({ error: "GEMINI_API_KEY missing" });
+  }
+
+  try {
+    const response = await ai.models.generateContent({
+      model: GEMINI_MODEL,
+      contents: buildContents(message, history),
+      config: {
+        systemInstruction: IDENTITY_AND_BENGALI_INSTRUCTION,
+        temperature: 0.7,
+        maxOutputTokens: 512
+      }
+    });
+
+    const reply = (response?.text || "").trim();
+    const audioBase64 = reply ? await synthesizeCartesiaChunk(reply) : null;
+
+    return res.json({
+      ok: true,
+      reply,
+      audioBase64,
+      audioSource: audioBase64 ? "cartesia" : "fallback_tts"
+    });
+  } catch (err) {
+    console.error("Chat error:", err?.message || err);
+    return res.status(500).json({ error: "সার্ভারে সাময়িক সমস্যা হয়েছে।" });
+  }
+});
+
 app.post("/api/julekha/chat/stream", async (req, res) => {
   const message = typeof req.body?.message === "string" ? req.body.message.trim() : "";
   const history = Array.isArray(req.body?.history) ? req.body.history : [];
@@ -125,7 +165,7 @@ app.post("/api/julekha/chat/stream", async (req, res) => {
   if (!message) {
     return res.status(400).json({ error: "message is required" });
   }
-  if (!GEMINI_API_KEY) {
+  if (!ai) {
     return res.status(500).json({ error: "GEMINI_API_KEY missing" });
   }
 
@@ -133,10 +173,6 @@ app.post("/api/julekha/chat/stream", async (req, res) => {
   res.setHeader("Cache-Control", "no-cache, no-transform");
   res.setHeader("Connection", "keep-alive");
   res.flushHeaders?.();
-
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-    GEMINI_MODEL
-  )}:streamGenerateContent?alt=sse&key=${encodeURIComponent(GEMINI_API_KEY)}`;
 
   let fullReply = "";
   let pendingBuffer = "";
@@ -154,60 +190,28 @@ app.post("/api/julekha/chat/stream", async (req, res) => {
   };
 
   try {
-    const geminiRes = await fetch(url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        systemInstruction: { parts: [{ text: IDENTITY_AND_BENGALI_INSTRUCTION }] },
-        contents: buildContents(message, history),
-        generationConfig: { temperature: 0.7, maxOutputTokens: 512 }
-      })
+    const stream = await ai.models.generateContentStream({
+      model: GEMINI_MODEL,
+      contents: buildContents(message, history),
+      config: {
+        systemInstruction: IDENTITY_AND_BENGALI_INSTRUCTION,
+        temperature: 0.7,
+        maxOutputTokens: 512
+      }
     });
 
-    if (!geminiRes.ok || !geminiRes.body) {
-      const errText = await geminiRes.text().catch(() => "");
-      sendSse(res, "error", { message: errText || `Gemini HTTP ${geminiRes.status}` });
-      return res.end();
-    }
+    for await (const chunk of stream) {
+      const delta = chunk?.text || "";
+      if (!delta) continue;
 
-    const reader = geminiRes.body.getReader();
-    const decoder = new TextDecoder();
-    let sseBuffer = "";
+      fullReply += delta;
+      pendingBuffer += delta;
+      sendSse(res, "delta", { text: delta });
 
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-
-      sseBuffer += decoder.decode(value, { stream: true });
-      const lines = sseBuffer.split("\n");
-      sseBuffer = lines.pop() || "";
-
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed.startsWith("data:")) continue;
-        const jsonStr = trimmed.slice(5).trim();
-        if (!jsonStr || jsonStr === "[DONE]") continue;
-
-        let parsed;
-        try {
-          parsed = JSON.parse(jsonStr);
-        } catch {
-          continue;
-        }
-
-        const parts = parsed?.candidates?.[0]?.content?.parts || [];
-        const delta = parts.map((p) => p?.text || "").join("");
-        if (!delta) continue;
-
-        fullReply += delta;
-        pendingBuffer += delta;
-        sendSse(res, "delta", { text: delta });
-
-        const { chunks, remainder } = extractSpeakableChunks(pendingBuffer);
-        pendingBuffer = remainder;
-        for (const chunk of chunks) {
-          enqueueAudio(chunk);
-        }
+      const { chunks, remainder } = extractSpeakableChunks(pendingBuffer);
+      pendingBuffer = remainder;
+      for (const piece of chunks) {
+        enqueueAudio(piece);
       }
     }
 
@@ -220,7 +224,7 @@ app.post("/api/julekha/chat/stream", async (req, res) => {
     res.end();
   } catch (err) {
     console.error("Stream chat error:", err?.message || err);
-    sendSse(res, "error", { message: "সার্ভারে সাময়িক সমস্যা হয়েছে।" });
+    sendSse(res, "error", { message: "সার্ভারে সাময়িক সমস্যা হয়েছে।" });
     res.end();
   }
 });
