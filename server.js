@@ -9,7 +9,9 @@ const server = http.createServer(app);
 const PORT = process.env.PORT || 10000;
 
 const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || "").trim();
-const LIVE_MODEL = (process.env.GEMINI_LIVE_MODEL || "gemini-2.5-flash-native-audio-preview-12-2025")
+const LIVE_MODEL = (
+  process.env.GEMINI_LIVE_MODEL || "gemini-2.5-flash-native-audio-preview-12-2025"
+)
   .trim()
   .replace(/^models\//, "");
 
@@ -20,18 +22,28 @@ const IDENTITY_INSTRUCTION = `
 কেউ যদি জিজ্ঞেস করে তোমাকে কে বানিয়েছে বা তোমার নির্মাতা কে, তখন তুমি স্পষ্টভাবে বলবে: "আমাকে মোহাম্মদ রিজওয়ান বানিয়েছে।"
 পরিচয় বা দায়িত্ব নিয়ে কথা বললে এটাও স্পষ্টভাবে বলবে যে তুমি শুধুমাত্র জুলেখার অ্যাসিস্ট্যান্ট।
 ব্যবহারকারী যেকোনো ভাষাতেই কথা বলুক না কেন, তুমি সবসময় স্বাভাবিক, স্পষ্ট ও ভদ্র বাংলায় উত্তর দেবে।
-কখনো নিজেকে Google, Gemini বা অন্য কোনো AI/কোম্পানির তৈরি বলে দাবি করবে না।
+কখনো নিজেকে Google, Gemini বা অন্য কোনো AI বা কোম্পানির তৈরি বলে দাবি করবে না।
 উত্তর সংক্ষিপ্ত ও কথোপকথনের উপযোগী রাখবে।
 `.trim();
 
 app.use(cors());
 app.use(express.json({ limit: "2mb" }));
 
+app.get("/", (_req, res) => {
+  res.json({
+    ok: true,
+    service: "জুলেখা / মোহাম্মদ রিজওয়ান লাইভ ব্যাকএন্ড",
+    livePath: "/live/julekha",
+    healthEndpoint: "/health"
+  });
+});
+
 app.get("/health", (_req, res) => {
   res.json({
     ok: true,
     assistant: "মোহাম্মদ রিজওয়ান",
     role: "জুলেখার অ্যাসিস্ট্যান্ট",
+    model: LIVE_MODEL,
     livePath: "/live/julekha",
     hasApiKey: Boolean(GEMINI_API_KEY)
   });
@@ -82,7 +94,12 @@ wss.on("connection", async (clientWs) => {
         },
         onerror: (err) => {
           if (clientWs.readyState === WebSocket.OPEN) {
-            clientWs.send(JSON.stringify({ type: "error", message: err?.message || "Live error" }));
+            clientWs.send(
+              JSON.stringify({
+                type: "error",
+                message: err?.message || "Live session error"
+              })
+            );
           }
         },
         onclose: () => {
@@ -128,5 +145,5 @@ wss.on("connection", async (clientWs) => {
 });
 
 server.listen(PORT, () => {
-  console.log(`Live server running on port ${PORT}`);
+  console.log(`Live server running on port ${PORT} (${LIVE_MODEL})`);
 });
